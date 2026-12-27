@@ -8,5 +8,6 @@ pub mod history;
 pub mod matrix;
 pub mod policy;
 pub mod report;
+mod review;
 pub mod rose;
 pub mod store;

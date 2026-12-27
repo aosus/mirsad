@@ -13,6 +13,11 @@ device_id = "mirsad-bot"
 monitored_rooms = []
 # Private room for enforcement notices and classifier errors (optional).
 # mod_room = "!opsroom:aosus.org"
+# Opt in to private review posts and SQLite evidence retention by setting
+# mod_room and individual reviewer IDs. Never list a shared bridge account.
+# reviewer_ids = ["@moderator:aosus.org", "@telegram_12345:aosus.org"]
+# Also archive this percentage of otherwise unselected scans (0..100).
+review_sample_percent = 0
 autojoin = true
 
 [decider]

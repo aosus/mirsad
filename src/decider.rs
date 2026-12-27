@@ -217,10 +217,7 @@ pub fn message_state(
     room_id: &str,
     max_chars: usize,
 ) -> serde_json::Value {
-    let mut text = body.to_string();
-    if text.len() > max_chars {
-        text.truncate(max_chars);
-    }
+    let text: String = body.chars().take(max_chars).collect();
     serde_json::json!({
         "message": text,
         "author": author,
@@ -266,10 +263,7 @@ pub fn message_state_with_image(
     max_chars: usize,
     image: &ImageAttachment,
 ) -> serde_json::Value {
-    let mut text = body.to_string();
-    if text.len() > max_chars {
-        text.truncate(max_chars);
-    }
+    let text: String = body.chars().take(max_chars).collect();
     let data_url = format!(
         "data:{};base64,{}",
         image.mime,

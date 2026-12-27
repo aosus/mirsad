@@ -3,7 +3,7 @@
 //! Matrix already stores messages, identities, and room state; Rose owns
 //! Telegram warnings. We keep only what the bot itself must remember:
 //! activity counters, trust/protection flags, Matrix-native warnings,
-//! and enforcement ids for duplicate suppression.
+//! enforcement ids for duplicate suppression, and opt-in review cases.
 
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -66,7 +66,7 @@ impl Store {
         Ok(s)
     }
 
-    fn conn(&self) -> Result<rusqlite::Connection> {
+    pub(crate) fn conn(&self) -> Result<rusqlite::Connection> {
         rusqlite::Connection::open(&self.path).with_context(|| format!("opening {}", self.path))
     }
 
@@ -104,6 +104,7 @@ impl Store {
              );",
         )
         .context("migrating sqlite schema")?;
+        c.execute_batch(include_str!("review.sql"))?;
         // Trust is a stronger claim than one join observation: anyone who has
         // earned trust is an established member and must never stay
         // ban-eligible as a "verified newcomer". Heals rows that were marked

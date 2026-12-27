@@ -50,6 +50,7 @@ use crate::{
     enforcement::{decide, Action, EnforcementInput, Protection},
     history::{check_sender_history, decide_verdict, history_label, HistoryInfo, HistoryVerdict},
     report::diagnostic_message,
+    review::{self, Sample},
     rose::{build_warn_command, is_bridged_telegram, language_reason, spam_reason},
     store::Store,
 };
@@ -71,6 +72,7 @@ pub struct AppState {
     pub cat_q: String,
     pub decider: DeciderClient,
     pub store: Store,
+    pub review_lock: Mutex<()>,
     pub reports: Mutex<HashMap<String, Vec<Instant>>>,
     /// Suspect history verdicts per room|user, with check timestamp (24h TTL).
     pub history_cache: Mutex<HashMap<String, (i64, HistoryInfo)>>,
@@ -199,6 +201,16 @@ pub async fn run(client: Client, state: Arc<AppState>) -> Result<()> {
         client.add_event_handler(handle_invite);
     }
     client.add_event_handler(handle_member);
+    client.add_event_handler(review::handle_reaction);
+    let store = state.store.clone();
+    tokio::spawn(async move {
+        loop {
+            if let Err(e) = store.expire_scans() {
+                warn!("pruning unselected scan metadata: {e:#}");
+            }
+            tokio::time::sleep(Duration::from_secs(86400)).await;
+        }
+    });
     {
         let s = state.clone();
         client.add_event_handler(
@@ -370,7 +382,26 @@ async fn on_message(
         return;
     }
 
-    if is_report(&ev.content, &body, &own_id) {
+    // Matrix clients can prepend a quoted reply fallback to the command.
+    let command = if body.starts_with("> ") && reply_target_id(&ev.content).is_some() {
+        body.split_once("\n\n")
+            .map_or(body.as_str(), |(_, text)| text.trim())
+    } else {
+        &body
+    };
+    if command == "/markspam" && state.config.matrix.reviewer_ids.contains(&sender) {
+        if let Err(e) = mark_spam(&state, &client, &room, &ev).await {
+            warn!("markspam failed: {e:#}");
+            notify_mods(
+                &state,
+                &client,
+                "Could not record /markspam. Check the reply target and review log.",
+            )
+            .await;
+        }
+        return;
+    }
+    if is_report(&ev.content, command, &own_id) {
         handle_report(ev, room, client, state, body).await;
         return;
     }
@@ -419,12 +450,16 @@ async fn on_message(
     if image_source.is_some() && !state.config.decider.images_enabled {
         return;
     }
-    let image = match image_source {
+    let image_uri = match &image_source {
+        Some((MediaSource::Plain(uri), _)) => Some(uri.as_str()),
+        _ => None,
+    };
+    let image = match &image_source {
         Some((source, filename)) => {
             fetch_image(
                 &client,
-                &source,
-                &filename,
+                source,
+                filename,
                 state.config.decider.max_image_bytes,
             )
             .await
@@ -433,7 +468,7 @@ async fn on_message(
     };
 
     match classify_message(&state, &body, &sender, &room_id, image.as_ref()).await {
-        Ok(cls) => {
+        Ok((cls, input)) => {
             let row = state
                 .store
                 .get_user(&sender)
@@ -477,14 +512,26 @@ async fn on_message(
                     state.config.trust.min_days,
                 );
             }
-            apply_enforcement(
+            handle_decision(
                 &state,
                 &room,
                 &client,
-                ev.event_id.as_str(),
-                &sender,
-                &cls,
-                &decision,
+                Sample {
+                    room: &room_id,
+                    event: ev.event_id.as_str(),
+                    author: &sender,
+                    body: &body,
+                    image_uri,
+                    input: &input,
+                },
+                Scan {
+                    cls: &cls,
+                    decision: &decision,
+                    protection,
+                    trusted: row.trusted,
+                    report: false,
+                    duplicate: false,
+                },
             )
             .await;
         }
@@ -588,7 +635,7 @@ async fn handle_report(
     // FRESH classification, ignoring trust/cache. Photo reports include the
     // image itself, not just the filename.
     let room_id = room.room_id().to_string();
-    let image = match reported.image {
+    let image = match &reported.image {
         Some((mxc, ref filename)) if state.config.decider.images_enabled => {
             let uri: OwnedMxcUri = mxc.as_str().into();
             fetch_image(
@@ -601,7 +648,7 @@ async fn handle_report(
         }
         _ => None,
     };
-    let cls = match classify_message(
+    let (cls, input) = match classify_message(
         &state,
         &target_body,
         &target_author,
@@ -650,19 +697,28 @@ async fn handle_report(
         prior_warns: row.matrix_warns,
     });
     let duplicate = state.store.already_enforced(&target_id).unwrap_or(false);
-    let mut failures = Vec::new();
-    if !duplicate {
-        failures = apply_enforcement(
-            &state,
-            &room,
-            &client,
-            &target_id,
-            &target_author,
-            &cls,
-            &decision,
-        )
-        .await;
-    }
+    let failures = handle_decision(
+        &state,
+        &room,
+        &client,
+        Sample {
+            room: &room_id,
+            event: &target_id,
+            author: &target_author,
+            body: &target_body,
+            image_uri: reported.image.as_ref().map(|(uri, _)| uri.as_str()),
+            input: &input,
+        },
+        Scan {
+            cls: &cls,
+            decision: &decision,
+            protection,
+            trusted: row.trusted,
+            report: true,
+            duplicate,
+        },
+    )
+    .await;
     let (trust_label, stored_prot_label) = state.trust_labels_inner(&target_author);
     let prot_label = if !decision.spam_hit && !decision.language_hit {
         "not checked (no violation)".to_string()
@@ -929,31 +985,44 @@ async fn check_rate_limit(state: &AppState, reporter: &str) -> bool {
     true
 }
 
+fn model_input(
+    state: &AppState,
+    body: &str,
+    author: &str,
+    room_id: &str,
+    image: Option<&ImageAttachment>,
+) -> serde_json::Value {
+    let limit = state.config.decider.max_chars;
+    match image {
+        Some(img) => message_state_with_image(body, author, room_id, limit, img),
+        None => message_state(body, author, room_id, limit),
+    }
+}
+
 async fn classify_message(
     state: &AppState,
     body: &str,
     author: &str,
     room_id: &str,
     image: Option<&ImageAttachment>,
-) -> Result<Classification> {
-    let st = match image {
-        Some(img) => {
-            message_state_with_image(body, author, room_id, state.config.decider.max_chars, img)
-        }
-        None => message_state(body, author, room_id, state.config.decider.max_chars),
-    };
+) -> Result<(Classification, serde_json::Value)> {
+    let st = model_input(state, body, author, room_id, image);
     let resp = state
         .decider
         .classify(st.clone(), state.questions.clone())
         .await?;
-    let raw = serde_json::json!({"answers": resp.answers, "model": resp.model});
-    Ok(Classification::from_response(
-        &resp,
-        raw,
-        &state.spam_q,
-        &state.lang_q,
-        &state.cat_q,
-        state.decider.model(),
+    let raw =
+        serde_json::json!({"answers": resp.answers, "model": resp.model, "usage": resp.usage});
+    Ok((
+        Classification::from_response(
+            &resp,
+            raw,
+            &state.spam_q,
+            &state.lang_q,
+            &state.cat_q,
+            state.decider.model(),
+        ),
+        st,
     ))
 }
 
@@ -1081,6 +1150,139 @@ async fn fetch_event_text(room: &Room, event_id: &str) -> Result<ReportedEvent> 
     })
 }
 
+// A moderator can label a missed message before deleting it, even if the
+// model is offline or the author was trusted and skipped routine scanning.
+async fn mark_spam(
+    state: &AppState,
+    client: &Client,
+    room: &Room,
+    ev: &OriginalSyncRoomMessageEvent,
+) -> Result<()> {
+    let event = reply_target_id(&ev.content).context("reply required")?;
+    let target = fetch_event_text(room, &event).await?;
+    anyhow::ensure!(
+        target.sender != state.config.matrix.user_id,
+        "cannot label bot posts"
+    );
+    let image = match &target.image {
+        Some((uri, name)) if state.config.decider.images_enabled => {
+            fetch_image(
+                client,
+                &MediaSource::Plain(uri.as_str().into()),
+                name,
+                state.config.decider.max_image_bytes,
+            )
+            .await
+        }
+        _ => None,
+    };
+    let room_id = room.room_id().as_str();
+    let input = model_input(state, &target.body, &target.sender, room_id, image.as_ref());
+    let sample = Sample {
+        room: room_id,
+        event: &event,
+        author: &target.sender,
+        body: &target.body,
+        image_uri: target.image.as_ref().map(|(uri, _)| uri.as_str()),
+        input: &input,
+    };
+    let _guard = state.review_lock.lock().await;
+    let id = sample.archive(&state.store.conn()?)?;
+    if state
+        .store
+        .review_action(id, ev.event_id.as_str(), ev.sender.as_str(), "spam")?
+    {
+        review::publish(state, client, id).await?;
+    }
+    Ok(())
+}
+
+struct Scan<'a> {
+    cls: &'a Classification,
+    decision: &'a crate::enforcement::EnforcementDecision,
+    protection: Protection,
+    trusted: bool,
+    report: bool,
+    duplicate: bool,
+}
+
+async fn handle_decision(
+    state: &AppState,
+    room: &Room,
+    client: &Client,
+    sample: Sample<'_>,
+    scan: Scan<'_>,
+) -> Vec<String> {
+    let Scan {
+        cls,
+        decision,
+        protection,
+        trusted,
+        report,
+        duplicate,
+    } = scan;
+    let cfg = &state.config;
+    let run = if cfg.matrix.reviewer_ids.is_empty() {
+        None
+    } else {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hash = DefaultHasher::new();
+        sample.event.hash(&mut hash);
+        let selected = decision.spam_hit
+            || decision.action.destructive()
+            || hash.finish() % 100 < u64::from(cfg.matrix.review_sample_percent);
+        let meta = serde_json::json!({
+            "model":cls.model, "response":cls.raw, "score":cls.spam_score,
+            "threshold":cfg.policy.spam_threshold, "spam_hit":decision.spam_hit,
+            "spam_question":cfg.policy.spam_question, "max_chars":cfg.decider.max_chars,
+            "category":cls.category, "language_threshold":cfg.policy.language_threshold,
+            "trusted":trusted, "protection":format!("{protection:?}"), "dry_run":cfg.policy.dry_run,
+            "action":decision.action.as_str(), "explanation":decision.explanation, "duplicate":duplicate,
+        });
+        match state
+            .store
+            .record_scan(&sample, report, selected, &state.questions, meta)
+        {
+            Ok(run) => Some(run),
+            Err(e) => {
+                error!("review archive failed for {}: {e:#}", sample.event);
+                notify_mods(state, client, "Review archive failed. Check storage.").await;
+                if decision.action.destructive() {
+                    return vec!["archive failed, no enforcement attempted".to_owned()];
+                }
+                None
+            }
+        }
+    };
+    let case_id = run.as_ref().and_then(|r| r.case_id);
+    let (failures, ban_reason) = if duplicate {
+        (vec!["duplicate".into()], None)
+    } else {
+        apply_enforcement(state, room, client, &sample, cls, decision, case_id).await
+    };
+    if let Some(run) = run {
+        if let Err(e) = state
+            .store
+            .finish_run(&run, &failures, ban_reason.as_deref())
+        {
+            error!("saving enforcement outcome: {e:#}");
+        }
+        if let Some(id) = case_id {
+            let _guard = state.review_lock.lock().await;
+            if let Err(e) = review::publish(state, client, id).await {
+                error!("publishing review #{id}: {e:#}");
+                notify_mods(
+                    state,
+                    client,
+                    &format!("Review #{id} saved but could not be posted."),
+                )
+                .await;
+            }
+        }
+    }
+    failures
+}
+
 /// Apply the enforcement decision. Returns a list of human-readable failure
 /// notes (empty when everything worked) so diagnostics report the OUTCOME,
 /// not just the intent — a 403 on redact must never again look like a delete.
@@ -1088,11 +1290,14 @@ async fn apply_enforcement(
     state: &AppState,
     room: &Room,
     client: &Client,
-    event_id: &str,
-    author: &str,
+    sample: &Sample<'_>,
     cls: &Classification,
     decision: &crate::enforcement::EnforcementDecision,
-) -> Vec<String> {
+    case_id: Option<i64>,
+) -> (Vec<String>, Option<String>) {
+    let event_id = sample.event;
+    let author = sample.author;
+    let mut ban_reason = None;
     let mut failures = Vec::new();
     let room_id = room.room_id().to_string();
     info!(
@@ -1105,6 +1310,7 @@ async fn apply_enforcement(
     );
     match decision.action {
         Action::None => {}
+        Action::NotifyMods if case_id.is_some() => {}
         Action::NotifyMods => {
             notify_mods(
                 state,
@@ -1126,7 +1332,10 @@ async fn apply_enforcement(
                 .unwrap_or(true)
             {
                 info!("duplicate enforcement suppressed for {event_id}");
-                return vec!["already enforced earlier; no duplicate action taken".to_string()];
+                return (
+                    vec!["already enforced earlier; no duplicate action taken".to_string()],
+                    None,
+                );
             }
             // Redact first so the content disappears even if later steps fail.
             if let Err(e) = redact(room, event_id).await {
@@ -1151,16 +1360,21 @@ async fn apply_enforcement(
                         "bulk cleanup incomplete: {bulk_ok} deleted, {bulk_failed} failed"
                     ));
                 }
-                if let Err(e) = ban(room, author, cls).await {
+                let mut reason = spam_reason(&cls.category, cls.spam_score);
+                if let Some(id) = case_id {
+                    reason.push_str(&format!(" [Mirsad #{id}]"));
+                }
+                if let Err(e) = ban(room, author, &reason).await {
                     error!("ban {author} failed: {e:#}");
                     failures.push(format!("user NOT banned: {e:#}"));
                 } else {
+                    ban_reason = Some(reason);
                     info!("banned {author} for spam in {room_id}");
                 }
             }
         }
     }
-    failures
+    (failures, ban_reason)
 }
 
 async fn redact(room: &Room, event_id: &str) -> Result<()> {
@@ -1234,12 +1448,11 @@ fn redact_candidates(events: &[serde_json::Value], sender: &str, exclude: &str) 
         .collect()
 }
 
-async fn ban(room: &Room, user_id: &str, cls: &Classification) -> Result<()> {
+async fn ban(room: &Room, user_id: &str, reason: &str) -> Result<()> {
     let owned: OwnedUserId = user_id
         .try_into()
         .map_err(|e| anyhow::anyhow!("bad user id: {e}"))?;
-    let reason = spam_reason(&cls.category, cls.spam_score);
-    room.ban_user(&owned, Some(reason.as_str()))
+    room.ban_user(&owned, Some(reason))
         .await
         .context("ban failed")?;
     Ok(())

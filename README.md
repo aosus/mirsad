@@ -13,7 +13,7 @@ Mirsad watches configured rooms, asks an inexpensive **decision model** (via the
   - *Membership protection* (ban safety): only verified newcomers (join observed after startup, or no visible history at all) can be auto-banned. Everyone else — baseline members, unknown history, or established activity — is protected from automatic permanent bans forever.
 - **Exclusions.** `exclusions.user_ids` (exact or `prefix*`) skips admins/bots/bridges, and room staff (moderators/admins/owners by Matrix power level, default ≥50) are skipped automatically — no listing needed.
 - **Rose stays authoritative** for Telegram warnings: Mirsad sends the configured warn command through the bridge and keeps no Telegram counters. Matrix-native warnings are counted locally for escalation.
-- **SQLite only.** Activity counters, trust/protection flags, enforcement ids (duplicate suppression), Matrix-native warns. No message history, no classification cache — every `/spam` report re-runs the model.
+- **SQLite only.** Activity counters, trust/protection flags, enforcement ids (duplicate suppression), Matrix-native warns. Optional private review archive. Every `/spam` report re-runs the model.
 
 ## Quick start
 
@@ -56,6 +56,46 @@ Switch models with one line (`decider.model`), e.g. `perplexity/pplx-decider-fla
 ## Manual reports
 
 Reply to any suspicious message with `/spam` or a mention of the bot. Mirsad re-classifies from scratch and posts a public report: scores, thresholds, category probabilities, trust/protection status, action taken, and why. Repeat reports on the same message never double-punish (rate-limited per reporter, duplicate enforcement suppressed).
+
+## Private Matrix reviews
+
+To enable archival, set both options under `[matrix]` and restart. Choose a private room where **everyone can see deleted content from all monitored rooms**. Mirsad skips routine moderation and public reports in this room.
+
+```toml
+mod_room = "!opsroom:aosus.org"
+reviewer_ids = ["@moderator:aosus.org"]
+review_sample_percent = 0
+```
+
+With reviewers enabled, Mirsad saves the source message before enforcement, then posts one Arabic review message per case in the moderator room. This includes spam hits, destructive decisions, manual reports and optional samples of other scans. A failed archive blocks destructive action on that message. A failed post leaves the case in SQLite and logs an error.
+
+React to **Mirsad's review post** even if the source message is gone. Only exact reviewer IDs can act. Mirsad edits that post with the latest review and reviewer.
+
+| Reaction | Effect |
+|---|---|
+| ✅ or 👍 | Label as spam |
+| ❌ or 👎 | Label as legitimate |
+| 🤔 | Set aside as uncertain |
+| 🔓 or 🕊️ | Undo the corresponding Mirsad ban in the original room |
+
+Labels never punish or unban. The latest label wins. Removing a reaction has no effect. Add another reaction to correct a label. Unlocking preserves the label and cannot restore deleted messages. It requires live mode and a current ban by this bot with the same case-specific reason. If verification fails, check membership manually. Mirsad handles new events after startup sync. If a reaction sent while offline has no acknowledgement, remove it and react again.
+
+**Missed spam:** Before deleting it, an authorized reviewer can reply `/markspam` to the original message. This records a spam label without calling the classifier or punishing the author. Anyone can still use `/spam` for a fresh check under the usual enforcement rules.
+
+**Telegram bridges:** No Telegram token is used. Verify in staging that posts, edits, individual Matrix reaction senders and unbans propagate. Never authorize a shared bridge identity. If the bridge omits reactions, cannot send either unlock emoji or hides the reviewer, react in Matrix directly.
+
+### Export reviewed examples
+
+```bash
+umask 077
+mirsad --config config/config.toml --export-reviewed > reviewed.jsonl
+```
+
+No login or model call is needed. Each line contains one reviewed example, its model input with room and author fields removed, the human label and all recorded runs with model, policy questions, scores, thresholds, protection and enforcement metadata. The result compares the label to the first routine scan. A later report cannot overwrite a miss. Skipped or expired scans yield `no_original_scan`. Uncertain and unreviewed cases are excluded.
+
+Treat SQLite, backups, the moderator room and exports as sensitive. Selected cases, including analyzed images and review history, persist until removed. Other scans retain metadata without message bodies for 30 days with daily cleanup. Review posts show up to 2,400 characters and reference the original Matrix media where available. Exported text and images can still identify people.
+
+For model comparisons, replay the same reviewed examples for both models. Use `review_sample_percent` to include ordinary messages. A dataset dominated by flags and reports cannot estimate room-wide accuracy on its own.
 
 ## Deployment checklist (do this before `dry_run = false`)
 
