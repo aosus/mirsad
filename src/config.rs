@@ -51,6 +51,12 @@ pub struct MatrixConfig {
     /// Optional private room for enforcement notifications / errors.
     #[serde(default)]
     pub mod_room: Option<String>,
+    /// Exact, individually attributable Matrix IDs. Empty disables archival.
+    #[serde(default)]
+    pub reviewer_ids: Vec<String>,
+    /// Percentage of otherwise unselected scans to send for review.
+    #[serde(default)]
+    pub review_sample_percent: u8,
     /// Auto-join invites.
     #[serde(default = "default_true")]
     pub autojoin: bool,
@@ -289,6 +295,8 @@ impl Default for MatrixConfig {
             device_id: default_device_id(),
             monitored_rooms: vec![],
             mod_room: None,
+            reviewer_ids: vec![],
+            review_sample_percent: 0,
             autojoin: true,
         }
     }
@@ -405,6 +413,26 @@ impl AppConfig {
             ["warn", "delete", "ignore"].contains(&self.policy.language_action.as_str()),
             "policy.language_action must be warn|delete|ignore"
         );
+        anyhow::ensure!(
+            self.matrix.review_sample_percent <= 100,
+            "invalid review_sample_percent"
+        );
+        if !self.matrix.reviewer_ids.is_empty() {
+            use matrix_sdk::ruma::{RoomId, UserId};
+            let room = self
+                .matrix
+                .mod_room
+                .as_deref()
+                .context("reviewer_ids requires matrix.mod_room")?;
+            RoomId::parse(room).context("invalid matrix.mod_room")?;
+            for id in &self.matrix.reviewer_ids {
+                UserId::parse(id).context("invalid Matrix reviewer ID")?;
+                anyhow::ensure!(
+                    !id.contains('*') && id != &self.matrix.user_id,
+                    "reviewer must be an individual Matrix ID"
+                );
+            }
+        }
         anyhow::ensure!(self.trust.min_messages >= 0, "trust.min_messages >= 0");
         anyhow::ensure!(self.trust.min_days >= 0, "trust.min_days >= 0");
         Ok(())
@@ -416,6 +444,9 @@ impl AppConfig {
     }
 
     pub fn room_monitored(&self, room_id: &str) -> bool {
+        if self.matrix.mod_room.as_deref() == Some(room_id) {
+            return false;
+        }
         if self.matrix.monitored_rooms.is_empty() {
             return true;
         }

@@ -3,3 +3,4 @@ mirsad.db*
 *.db-journal
 matrix-store/
 .env
+*.jsonl

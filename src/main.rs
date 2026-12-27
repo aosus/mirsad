@@ -16,6 +16,9 @@ struct Cli {
     /// Path to config.toml
     #[arg(long, default_value = "config/config.toml")]
     config: PathBuf,
+    /// Write reviewed examples as JSONL to stdout and exit without connecting.
+    #[arg(long, conflicts_with = "check_config")]
+    export_reviewed: bool,
     /// Validate configs and exit (no network needed, skips API key check)
     #[arg(long, default_value_t = false)]
     check_config: bool,
@@ -24,6 +27,7 @@ struct Cli {
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "mirsad=info".into()),
@@ -33,6 +37,9 @@ async fn main() -> Result<()> {
 
     let cfg = mirsad::config::AppConfig::load(&cli.config)
         .with_context(|| format!("loading {}", cli.config.display()))?;
+    if cli.export_reviewed {
+        return Store::open(&cfg.storage.sqlite_path)?.export_reviewed(std::io::stdout().lock());
+    }
     let policy = policy::PolicyFile::load(std::path::Path::new(&cfg.policy.questions_file))
         .context("loading decision-questions file")?;
     // Every *configured* question id must exist in the policy file.
@@ -99,6 +106,7 @@ async fn main() -> Result<()> {
         cat_q: cfg.policy.category_question.clone().unwrap_or_default(),
         decider,
         store,
+        review_lock: Mutex::new(()),
         reports: Mutex::new(HashMap::new()),
         history_cache: Mutex::new(HashMap::new()),
         power_cache: Mutex::new(HashMap::new()),
